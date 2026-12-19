@@ -1,0 +1,22 @@
+{
+  "name": "abap-llm-engine",
+  "version": "0.1.0",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "setup:offstack": "node tools/offstack/setup.mjs",
+    "prebuild": "npm run setup:offstack",
+    "build": "abap_transpile",
+    "test": "npm run build && node --enable-source-maps output/index.mjs && node --test tools/offstack/weight-reader.test.mjs tools/offstack/tokenizer.test.mjs",
+    "demo": "npm run build && node --enable-source-maps tools/offstack/demo.mjs",
+    "verify:smollm": "npm run build && node --expose-gc --enable-source-maps tools/offstack/verify-smollm.mjs",
+    "verify:generate": "npm run build && node --expose-gc --enable-source-maps tools/offstack/verify-generate.mjs",
+    "verify:envelope": "npm run build && node --expose-gc --enable-source-maps tools/offstack/verify-envelope.mjs",
+    "verify:profile": "npm run build && node --expose-gc --enable-source-maps tools/offstack/verify-profile.mjs",
+    "verify:tokenizer": "npm run build && node --enable-source-maps tools/offstack/verify-tokenizer.mjs"
+  },
+  "devDependencies": {
+    "@abaplint/runtime": "2.14.8",
+    "@abaplint/transpiler-cli": "2.14.8"
+  }
+}

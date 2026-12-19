@@ -22,6 +22,8 @@ CLASS zcl_llm_transformer_block DEFINITION
         num_kv_heads      TYPE i,
         head_dim          TYPE i,
         rms_norm_eps      TYPE f,
+        rope_theta TYPE f,
+        rope_split TYPE abap_bool,
       END OF ty_config.
 
     "! <p class="shorttext synchronized">Constructor</p>
@@ -82,11 +84,14 @@ CLASS zcl_llm_transformer_block IMPLEMENTATION.
     ms_config      = is_config.
 
     " Initialize attention module
+    DATA(lv_theta) = COND f( WHEN is_config-rope_theta > 0 THEN is_config-rope_theta ELSE 10000 ).
     mo_attention = NEW zcl_llm_attention(
       iv_num_heads    = is_config-num_heads
       iv_num_kv_heads = is_config-num_kv_heads
       iv_head_dim     = is_config-head_dim
-      iv_hidden_size  = is_config-hidden_size ).
+      iv_hidden_size  = is_config-hidden_size
+      iv_rope_theta = lv_theta
+      iv_rope_split = is_config-rope_split ).
 
     " Initialize FFN module
     mo_ffn = NEW zcl_llm_ffn(

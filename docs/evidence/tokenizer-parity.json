@@ -1,0 +1,17 @@
+{
+  "passed": true,
+  "model": "HuggingFaceTB/SmolLM2-135M",
+  "revision": "93efa2f097d58c2a74874c7e644dbc9b0cee75a2",
+  "tokenizer_sha256": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
+  "reference": "Hugging Face tokenizers 0.21.4",
+  "seed": 20261018,
+  "encoding_cases": 473,
+  "decoding_cases": 1016,
+  "vocabulary_size": 49152,
+  "merges": 48900,
+  "special_tokens": 17,
+  "elapsed_s": 0.787736875,
+  "node": "v22.13.0",
+  "tokenizer_execution": "ABAP",
+  "host_responsibility": "JSON asset loading only"
+}

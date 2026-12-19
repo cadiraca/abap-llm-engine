@@ -28,7 +28,9 @@ CLASS zcl_llm_attention DEFINITION
       IMPORTING iv_num_heads    TYPE i DEFAULT 9
                 iv_num_kv_heads TYPE i DEFAULT 3
                 iv_head_dim     TYPE i DEFAULT 64
-                iv_hidden_size  TYPE i DEFAULT 576.
+                iv_hidden_size  TYPE i DEFAULT 576
+                iv_rope_theta TYPE f DEFAULT '10000.0'
+                iv_rope_split TYPE abap_bool DEFAULT abap_false.
 
     "! <p class="shorttext synchronized">Set weight tensors</p>
     "! @parameter io_wq | Query projection weights (hidden_size, num_heads*head_dim)
@@ -59,6 +61,8 @@ CLASS zcl_llm_attention DEFINITION
       mv_head_dim     TYPE i,
       mv_hidden_size  TYPE i,
       mv_heads_per_kv TYPE i,  " num_heads / num_kv_heads (GQA group size)
+      mv_rope_theta TYPE f,
+      mv_rope_split TYPE abap_bool,
       mo_wq           TYPE REF TO zif_llm_tensor,
       mo_wk           TYPE REF TO zif_llm_tensor,
       mo_wv           TYPE REF TO zif_llm_tensor,
@@ -83,6 +87,8 @@ CLASS zcl_llm_attention IMPLEMENTATION.
     mv_head_dim     = iv_head_dim.
     mv_hidden_size  = iv_hidden_size.
     mv_heads_per_kv = iv_num_heads / iv_num_kv_heads.
+    mv_rope_theta = iv_rope_theta.
+    mv_rope_split = iv_rope_split.
   ENDMETHOD.
 
   METHOD set_weights.
@@ -114,7 +120,9 @@ CLASS zcl_llm_attention IMPLEMENTATION.
       io_q        = lo_q
       io_k        = lo_k
       iv_position = iv_position
-      iv_head_dim = mv_head_dim ).
+      iv_head_dim = mv_head_dim
+      iv_theta = mv_rope_theta
+      iv_split_half = mv_rope_split ).
 
     " Step 3: Store K, V in cache for this position
     DATA(ls_kv_entry) = VALUE ty_kv_entry(
@@ -135,7 +143,7 @@ CLASS zcl_llm_attention IMPLEMENTATION.
         iv_length = mv_head_dim ).
 
       " Determine which KV head group this query head uses
-      DATA(lv_kv_head) = lv_h / mv_heads_per_kv.
+      DATA(lv_kv_head) = lv_h DIV mv_heads_per_kv.
 
       " Compute attention scores against all cached positions
       DATA(lt_scores) = VALUE ty_float_tab( ).

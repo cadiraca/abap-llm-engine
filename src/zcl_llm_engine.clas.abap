@@ -35,7 +35,29 @@ CLASS zcl_llm_engine DEFINITION
         max_position      TYPE i,
         rms_norm_eps      TYPE f,
         rope_theta        TYPE f,
+        rope_split TYPE abap_bool,
+        tie_embeddings TYPE abap_bool,
+        eos_token_id TYPE i,
       END OF ty_model_config,
+
+      "! One generated step: emitted token plus the logits it was argmax of
+      BEGIN OF ty_gen_step,
+        step            TYPE i,
+        position        TYPE i,
+        next_token_id   TYPE i,
+        logits          TYPE zif_llm_tensor=>ty_float_tab,
+      END OF ty_gen_step,
+      ty_gen_steps TYPE STANDARD TABLE OF ty_gen_step WITH EMPTY KEY,
+
+      "! Result of greedy generation
+      BEGIN OF ty_gen_result,
+        prompt_token_ids    TYPE zcl_llm_bpe_tokenizer=>ty_token_ids,
+        generated_token_ids TYPE zcl_llm_bpe_tokenizer=>ty_token_ids,
+        final_token_ids     TYPE zcl_llm_bpe_tokenizer=>ty_token_ids,
+        steps               TYPE ty_gen_steps,
+        text                TYPE string,
+        stopped_on_eos      TYPE abap_bool,
+      END OF ty_gen_result,
 
       "! KV cache: one entry per layer
       BEGIN OF ty_layer_kv_cache,
@@ -62,6 +84,9 @@ CLASS zcl_llm_engine DEFINITION
     METHODS set_tokenizer
       IMPORTING io_tokenizer TYPE REF TO zcl_llm_bpe_tokenizer.
 
+    METHODS set_weight_reader IMPORTING io_reader TYPE REF TO zif_llm_weight_reader
+      iv_head_chunk TYPE i DEFAULT 256.
+
     "! <p class="shorttext synchronized">Generate text from prompt</p>
     "! @parameter iv_prompt | Input prompt text
     "! @parameter iv_max_tokens | Maximum tokens to generate (default 20)
@@ -74,8 +99,20 @@ CLASS zcl_llm_engine DEFINITION
                 iv_max_tokens    TYPE i DEFAULT 20
                 iv_temperature   TYPE f DEFAULT '0.7'
                 iv_top_k         TYPE i DEFAULT 40
-                iv_top_p         TYPE f DEFAULT '0.9'
+                 iv_top_p         TYPE f DEFAULT '0.9'
       RETURNING VALUE(rv_result) TYPE string.
+
+    "! <p class="shorttext synchronized">Greedy generation (deterministic)</p>
+    "! ABAP owns the token loop and greedy argmax selection.
+    "! Honors model-configured EOS, context window and output limit.
+    "! Records per-step logits and selected token for reference comparison.
+    "! @parameter iv_prompt | Input prompt text
+    "! @parameter iv_max_tokens | Maximum tokens to generate (default 20)
+    "! @parameter rs_result | Structured generation result (steps, tokens, text)
+    METHODS generate_greedy
+      IMPORTING iv_prompt        TYPE string
+                iv_max_tokens    TYPE i DEFAULT 20
+      RETURNING VALUE(rs_result) TYPE ty_gen_result.
 
     "! <p class="shorttext synchronized">Single forward pass</p>
     "! Runs one forward pass through the full model, returning logits.
@@ -105,6 +142,17 @@ CLASS zcl_llm_engine DEFINITION
       mo_final_norm      TYPE REF TO zif_llm_tensor,  " RMSNorm weight
       mo_lm_head         TYPE REF TO zif_llm_tensor,  " (hidden, vocab)
       mv_weights_loaded  TYPE abap_bool.
+    DATA mo_reader TYPE REF TO zif_llm_weight_reader.
+    DATA mv_head_chunk TYPE i VALUE 256.
+
+    METHODS streamed_forward
+      IMPORTING iv_token_id TYPE i iv_position TYPE i
+      CHANGING ct_kv_caches TYPE ty_kv_caches
+      RETURNING VALUE(ro_logits) TYPE REF TO zif_llm_tensor.
+    METHODS run_streamed_layer
+      IMPORTING iv_layer TYPE i io_hidden TYPE REF TO zif_llm_tensor iv_position TYPE i
+      CHANGING ct_cache TYPE zcl_llm_attention=>ty_kv_cache
+      RETURNING VALUE(ro_hidden) TYPE REF TO zif_llm_tensor.
 
     "! Initialize transformer blocks
     METHODS init_blocks.
@@ -138,7 +186,10 @@ CLASS zcl_llm_engine IMPLEMENTATION.
         head_dim          = 64
         max_position      = 8192
         rms_norm_eps      = '1E-05'
-        rope_theta        = '10000.0' ).
+        rope_theta        = '100000.0'
+        rope_split = abap_true
+        tie_embeddings = abap_true
+        eos_token_id = 0 ).
     ENDIF.
 
     " Initialize sampler
@@ -157,7 +208,8 @@ CLASS zcl_llm_engine IMPLEMENTATION.
       num_heads         = ms_config-num_heads
       num_kv_heads      = ms_config-num_kv_heads
       head_dim          = ms_config-head_dim
-      rms_norm_eps      = ms_config-rms_norm_eps ).
+      rms_norm_eps      = ms_config-rms_norm_eps
+      rope_theta = ms_config-rope_theta rope_split = ms_config-rope_split ).
 
     DO ms_config-num_layers TIMES.
       DATA(lv_layer_idx) = sy-index - 1.
@@ -252,6 +304,13 @@ CLASS zcl_llm_engine IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD forward_pass.
+    ASSERT lines( it_token_ids ) > 0.
+    IF mo_reader IS BOUND.
+      ro_logits = streamed_forward(
+        EXPORTING iv_token_id = it_token_ids[ lines( it_token_ids ) ] iv_position = iv_position
+        CHANGING ct_kv_caches = ct_kv_caches ).
+      RETURN.
+    ENDIF.
     "--------------------------------------------------------------------
     " Full forward pass for one token:
     " 1. Embedding lookup
@@ -371,8 +430,159 @@ CLASS zcl_llm_engine IMPLEMENTATION.
     rv_result = mo_tokenizer->decode( lt_token_ids ).
   ENDMETHOD.
 
+  METHOD generate_greedy.
+    "--------------------------------------------------------------------
+    " Greedy (argmax) autoregressive generation — T02.
+    " ABAP owns the token loop and greedy selection. KV caches are
+    " retained across steps. Per-step logits are recorded for an
+    " independent reference comparison. Model-configured EOS and
+    " context limits are honored.
+    "--------------------------------------------------------------------
+    ASSERT mv_weights_loaded = abap_true.
+    ASSERT mo_tokenizer IS BOUND.
+
+    " Step 1: Tokenize prompt
+    DATA(lt_token_ids) = mo_tokenizer->encode( iv_prompt ).
+    rs_result-prompt_token_ids = lt_token_ids.
+
+    " Step 2: Initialize KV caches (retained across every step)
+    DATA(lt_kv_caches) = init_kv_caches( ).
+
+    " Step 3: Prefill — process all prompt tokens to populate the cache
+    DATA(lv_pos) = 0.
+    DATA lo_logits TYPE REF TO zif_llm_tensor.
+    LOOP AT lt_token_ids INTO DATA(lv_token_id).
+      DATA(lt_current) = VALUE zcl_llm_bpe_tokenizer=>ty_token_ids(
+        ( lv_token_id ) ).
+      forward_pass(
+        EXPORTING it_token_ids = lt_current
+                  iv_position  = lv_pos
+        CHANGING  ct_kv_caches = lt_kv_caches
+        RECEIVING ro_logits    = lo_logits ).
+      lv_pos = lv_pos + 1.
+    ENDLOOP.
+
+    " Step 4: Greedy token loop
+    DATA(lv_gen) = 0.
+    WHILE lv_gen < iv_max_tokens.
+      " Greedy selection: sampler returns pure argmax when temperature < 0.001
+      DATA(lv_winner) = mo_sampler->sample(
+        io_logits      = lo_logits
+        iv_temperature = '0' ).
+
+      " Record the step (logits that produced this token + the winner)
+      APPEND VALUE ty_gen_step(
+        step          = lv_gen
+        position      = lv_pos - 1
+        next_token_id = lv_winner
+        logits        = lo_logits->get_data( ) ) TO rs_result-steps.
+      APPEND lv_winner TO rs_result-generated_token_ids.
+
+      " Honor model-configured EOS
+      IF lv_winner = ms_config-eos_token_id.
+        rs_result-stopped_on_eos = abap_true.
+        EXIT.
+      ENDIF.
+
+      " Honor context limit
+      IF lv_pos >= ms_config-max_position.
+        EXIT.
+      ENDIF.
+
+      " Forward pass for the newly generated token
+      lt_current = VALUE zcl_llm_bpe_tokenizer=>ty_token_ids(
+        ( lv_winner ) ).
+      forward_pass(
+        EXPORTING it_token_ids = lt_current
+                  iv_position  = lv_pos
+        CHANGING  ct_kv_caches = lt_kv_caches
+        RECEIVING ro_logits    = lo_logits ).
+
+      lv_pos = lv_pos + 1.
+      lv_gen = lv_gen + 1.
+    ENDWHILE.
+
+    " Step 5: Assemble final token sequence (prompt + generated) and decode
+    rs_result-final_token_ids = rs_result-prompt_token_ids.
+    LOOP AT rs_result-generated_token_ids INTO DATA(lv_gen_id).
+      APPEND lv_gen_id TO rs_result-final_token_ids.
+    ENDLOOP.
+    rs_result-text = mo_tokenizer->decode( rs_result-final_token_ids ).
+  ENDMETHOD.
+
   METHOD get_config.
     rs_config = ms_config.
+  ENDMETHOD.
+
+  METHOD set_weight_reader.
+    ASSERT io_reader IS BOUND.
+    ASSERT iv_head_chunk > 0.
+    mo_reader = io_reader.
+    mv_head_chunk = iv_head_chunk.
+    " Detach any tensors previously allocated by the eager path.
+    CLEAR: mo_embed_tokens, mo_final_norm, mo_lm_head, mt_blocks.
+    mv_weights_loaded = abap_true.
+  ENDMETHOD.
+
+  METHOD run_streamed_layer.
+    " All layer weights are local to this call; caches belong to the session.
+    DATA(lv_prefix) = |model.layers.{ iv_layer }.|.
+    DATA(lo_block) = NEW zcl_llm_transformer_block(
+      iv_layer_index = iv_layer
+      is_config = VALUE #( hidden_size = ms_config-hidden_size
+        intermediate_size = ms_config-intermediate_size num_heads = ms_config-num_heads
+        num_kv_heads = ms_config-num_kv_heads head_dim = ms_config-head_dim
+        rms_norm_eps = ms_config-rms_norm_eps rope_theta = ms_config-rope_theta
+        rope_split = ms_config-rope_split ) ).
+    lo_block->set_weights(
+      io_input_norm = mo_reader->read_tensor( |{ lv_prefix }input_layernorm.weight| )
+      io_post_norm = mo_reader->read_tensor( |{ lv_prefix }post_attention_layernorm.weight| )
+      io_wq = mo_reader->read_tensor( iv_name = |{ lv_prefix }self_attn.q_proj.weight| iv_transpose = abap_true )
+      io_wk = mo_reader->read_tensor( iv_name = |{ lv_prefix }self_attn.k_proj.weight| iv_transpose = abap_true )
+      io_wv = mo_reader->read_tensor( iv_name = |{ lv_prefix }self_attn.v_proj.weight| iv_transpose = abap_true )
+      io_wo = mo_reader->read_tensor( iv_name = |{ lv_prefix }self_attn.o_proj.weight| iv_transpose = abap_true )
+      io_gate_proj = mo_reader->read_tensor( iv_name = |{ lv_prefix }mlp.gate_proj.weight| iv_transpose = abap_true )
+      io_up_proj = mo_reader->read_tensor( iv_name = |{ lv_prefix }mlp.up_proj.weight| iv_transpose = abap_true )
+      io_down_proj = mo_reader->read_tensor( iv_name = |{ lv_prefix }mlp.down_proj.weight| iv_transpose = abap_true ) ).
+    lo_block->forward( EXPORTING io_x = io_hidden iv_position = iv_position
+      CHANGING ct_kv_cache = ct_cache RECEIVING ro_output = ro_hidden ).
+  ENDMETHOD.
+
+  METHOD streamed_forward.
+    ASSERT iv_token_id >= 0 AND iv_token_id < ms_config-vocab_size.
+    ASSERT iv_position >= 0 AND iv_position < ms_config-max_position.
+    DATA(lo_hidden) = mo_reader->read_tensor(
+      iv_name = 'model.embed_tokens.weight' iv_start = iv_token_id iv_rows = 1 ).
+    lo_hidden = lo_hidden->reshape( VALUE #( ( ms_config-hidden_size ) ) ).
+    DO ms_config-num_layers TIMES.
+      DATA(lv_layer) = sy-index - 1.
+      READ TABLE ct_kv_caches ASSIGNING FIELD-SYMBOL(<ls_cache>) WITH KEY layer_index = lv_layer.
+      IF sy-subrc <> 0.
+        APPEND VALUE #( layer_index = lv_layer ) TO ct_kv_caches.
+        READ TABLE ct_kv_caches ASSIGNING <ls_cache> WITH KEY layer_index = lv_layer.
+      ENDIF.
+      lo_hidden = run_streamed_layer( EXPORTING iv_layer = lv_layer io_hidden = lo_hidden
+        iv_position = iv_position CHANGING ct_cache = <ls_cache>-kv_cache ).
+    ENDDO.
+    lo_hidden = zcl_llm_math=>rms_norm( io_tensor = lo_hidden
+      io_weight = mo_reader->read_tensor( 'model.norm.weight' ) iv_eps = ms_config-rms_norm_eps ).
+    lo_hidden = lo_hidden->reshape( VALUE #( ( 1 ) ( ms_config-hidden_size ) ) ).
+    DATA(lv_head_name) = COND string( WHEN ms_config-tie_embeddings = abap_true
+      THEN 'model.embed_tokens.weight' ELSE 'lm_head.weight' ).
+    DATA lt_logits TYPE ty_float_tab.
+    DATA lv_start TYPE i.
+    WHILE lv_start < ms_config-vocab_size.
+      DATA(lv_rows) = nmin( val1 = mv_head_chunk val2 = ms_config-vocab_size - lv_start ).
+      DATA(lo_head) = mo_reader->read_tensor( iv_name = lv_head_name iv_start = lv_start
+        iv_rows = lv_rows iv_transpose = abap_true ).
+      DATA(lo_chunk) = lo_hidden->matmul( lo_head ).
+      DATA(lt_chunk) = lo_chunk->get_data( ).
+      APPEND LINES OF lt_chunk TO lt_logits.
+      CLEAR: lo_head, lo_chunk, lt_chunk.
+      lv_start = lv_start + lv_rows.
+    ENDWHILE.
+    ro_logits = zcl_llm_tensor=>create_from_float_table(
+      it_data = lt_logits it_shape = VALUE #( ( ms_config-vocab_size ) ) ).
   ENDMETHOD.
 
 ENDCLASS.

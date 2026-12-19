@@ -39,10 +39,6 @@ CLASS zcl_llm_tensor DEFINITION
   PROTECTED SECTION.
 
   PRIVATE SECTION.
-    CONSTANTS:
-      "! Tile/block size for tiled matrix multiplication
-      c_tile_size TYPE i VALUE 32.
-
     DATA:
       mt_data  TYPE ty_float_tab,
       mt_shape TYPE ty_shape,
@@ -116,25 +112,23 @@ CLASS zcl_llm_tensor IMPLEMENTATION.
 
   METHOD zif_llm_tensor~matmul.
     "--------------------------------------------------------------------
-    " Matrix multiplication with tiled (blocked) algorithm.
-    " this(M,K) @ other(K,N) = result(M,N)
+    " Matrix multiplication: this(M,K) @ other(K,N) = result(M,N).
     " For 1D tensors, treats them as row/column vectors.
+    " Flat i/j/k loop with a local scalar accumulator and hoisted row
+    " base offsets. The summation order over k is identical to the prior
+    " tiled version (ascending 0..K-1), so results are bit-identical;
+    " tiling gave no cache benefit for the M=1 (single-token) matmuls
+    " that dominate inference and only added per-tile bookkeeping.
     "--------------------------------------------------------------------
-    DATA: lv_m     TYPE i,
-          lv_k     TYPE i,
-          lv_n     TYPE i,
-          lv_ii    TYPE i,
-          lv_jj    TYPE i,
-          lv_kk    TYPE i,
-          lv_i     TYPE i,
-          lv_j     TYPE i,
-          lv_k_idx TYPE i,
-          lv_i_max TYPE i,
-          lv_j_max TYPE i,
-          lv_k_max TYPE i,
-          lv_sum   TYPE f,
-          lv_val_a TYPE f,
-          lv_val_b TYPE f.
+    DATA: lv_m      TYPE i,
+          lv_k      TYPE i,
+          lv_n      TYPE i,
+          lv_i      TYPE i,
+          lv_j      TYPE i,
+          lv_k_idx  TYPE i,
+          lv_a_base TYPE i,
+          lv_r_base TYPE i,
+          lv_sum    TYPE f.
 
     DATA(lt_shape_a) = mt_shape.
     DATA(lt_shape_b) = io_other->get_shape( ).
@@ -163,47 +157,25 @@ CLASS zcl_llm_tensor IMPLEMENTATION.
     DATA(lr_data_b) = CAST zcl_llm_tensor( io_other )->zif_llm_tensor~get_data_ref( ).
     DATA(lr_data_r) = lo_result->zif_llm_tensor~get_data_ref( ).
 
-    " Tiled matrix multiplication for cache efficiency
-    " Iterate over tiles
-    lv_ii = 0.
-    WHILE lv_ii < lv_m.
-      lv_i_max = nmin( val1 = lv_ii + c_tile_size  val2 = lv_m ).
+    lv_i = 0.
+    WHILE lv_i < lv_m.
+      lv_a_base = lv_i * lv_k.
+      lv_r_base = lv_i * lv_n.
 
-      lv_kk = 0.
-      WHILE lv_kk < lv_k.
-        lv_k_max = nmin( val1 = lv_kk + c_tile_size  val2 = lv_k ).
-
-        lv_jj = 0.
-        WHILE lv_jj < lv_n.
-          lv_j_max = nmin( val1 = lv_jj + c_tile_size  val2 = lv_n ).
-
-          " Inner tile computation
-          lv_i = lv_ii.
-          WHILE lv_i < lv_i_max.
-            lv_j = lv_jj.
-            WHILE lv_j < lv_j_max.
-              " Accumulate dot-product for this (i,j) element
-              lv_sum = lr_data_r->*[ lv_i * lv_n + lv_j + 1 ].
-              lv_k_idx = lv_kk.
-              WHILE lv_k_idx < lv_k_max.
-                lv_val_a = lr_data_a->*[ lv_i * lv_k + lv_k_idx + 1 ].
-                lv_val_b = lr_data_b->*[ lv_k_idx * lv_n + lv_j + 1 ].
-                lv_sum = lv_sum + lv_val_a * lv_val_b.
-                lv_k_idx = lv_k_idx + 1.
-              ENDWHILE.
-              lr_data_r->*[ lv_i * lv_n + lv_j + 1 ] = lv_sum.
-              lv_j = lv_j + 1.
-            ENDWHILE.
-            lv_i = lv_i + 1.
-          ENDWHILE.
-
-          lv_jj = lv_jj + c_tile_size.
+      lv_j = 0.
+      WHILE lv_j < lv_n.
+        " Dot product of row i of A with column j of B.
+        lv_sum = 0.
+        lv_k_idx = 0.
+        WHILE lv_k_idx < lv_k.
+          lv_sum = lv_sum + lr_data_a->*[ lv_a_base + lv_k_idx + 1 ] * lr_data_b->*[ lv_k_idx * lv_n + lv_j + 1 ].
+          lv_k_idx = lv_k_idx + 1.
         ENDWHILE.
-
-        lv_kk = lv_kk + c_tile_size.
+        lr_data_r->*[ lv_r_base + lv_j + 1 ] = lv_sum.
+        lv_j = lv_j + 1.
       ENDWHILE.
 
-      lv_ii = lv_ii + c_tile_size.
+      lv_i = lv_i + 1.
     ENDWHILE.
 
     ro_result = lo_result.
@@ -230,7 +202,7 @@ CLASS zcl_llm_tensor IMPLEMENTATION.
     DATA(lv_idx) = 1.
 
     LOOP AT lt_result ASSIGNING FIELD-SYMBOL(<lv_val>).
-      <lv_val> = <lv_val> * lt_other_data[ lv_idx ].
+      <lv_val> = CONV f( <lv_val> ) * lt_other_data[ lv_idx ].
       lv_idx = lv_idx + 1.
     ENDLOOP.
 
@@ -243,7 +215,7 @@ CLASS zcl_llm_tensor IMPLEMENTATION.
     DATA(lt_result) = mt_data.
 
     LOOP AT lt_result ASSIGNING FIELD-SYMBOL(<lv_val>).
-      <lv_val> = <lv_val> * iv_factor.
+      <lv_val> = CONV f( <lv_val> ) * iv_factor.
     ENDLOOP.
 
     ro_result = create_from_float_table(

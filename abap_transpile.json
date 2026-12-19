@@ -1,0 +1,20 @@
+{
+  "input_folder": ["src", "tools/offstack/abap"],
+  "input_filter": [
+    "/zif_llm_(tensor|weight_reader)\\.intf\\.",
+    "/cl_abap_random_float\\.clas\\.",
+    "/zcl_llm_(tensor|math|ffn|attention|transformer_block|engine|sampler|bpe_tokenizer|offstack|file_weights)\\.clas\\."
+  ],
+  "output_folder": "output",
+  "incremental_output": true,
+  "libs": [
+    { "folder": ".deps/open-abap-core", "name": "open-abap-core" }
+  ],
+  "write_unit_tests": true,
+  "write_source_map": true,
+  "options": {
+    "ignoreSyntaxCheck": false,
+    "unknownTypes": "compileError",
+    "addCommonJS": true
+  }
+}

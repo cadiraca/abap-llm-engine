@@ -1,5 +1,7 @@
 # ABAP LLM Engine 🧠
 
+**Project tracking:** [Backlog and current milestone](BACKLOG.md) · [Verified real-model results](docs/SMOLLM2-VERIFICATION.md)
+
 **Run a Large Language Model inside SAP S/4HANA. Pure ABAP. No external libraries.**
 
 > The world's first LLM inference engine implemented entirely in ABAP, running natively on the SAP application server with HANA acceleration.
@@ -24,7 +26,31 @@ Because we can. And because having an LLM running *inside* SAP means:
 
 ## Quick Start
 
-### Prerequisites
+### Local ABAP development without SAP
+
+The numerical core now compiles and runs under Node.js using the ABAP transpiler.
+With Node.js 22+ and Git installed:
+
+```sh
+npm ci
+npm test
+npm run demo
+```
+
+This runs sixteen ABAP Unit methods, four adapter tests, and a tiny nonzero
+transformer-block fixture at two positions. The local path also includes a
+streamed engine using real SmolLM2 weights: its first complete pass predicted
+`,` after `Hello`, matching every vocabulary logit to a NumPy reference within
+`6.3e-13`. See [real-model verification](docs/SMOLLM2-VERIFICATION.md) to reproduce
+it, and the [development plan](docs/OFF-STACK-DEVELOPMENT.md) for remaining work.
+
+The ABAP tokenizer also matches the pinned tokenizer on 473 encoding cases and
+1,016 additional decoding cases. See [tokenizer verification](docs/TOKENIZER-VERIFICATION.md)
+for `npm run verify:tokenizer` and reference preparation.
+
+### SAP setup
+
+#### Prerequisites
 
 | Requirement | Notes |
 |-------------|-------|
@@ -33,7 +59,7 @@ Because we can. And because having an LLM running *inside* SAP means:
 | ~300 MB free work process memory | For model weights in memory |
 | Python 3.8+ (on developer laptop) | Weight conversion only — not on SAP server |
 
-### Step-by-step
+#### Step-by-step
 
 ```
 1. Convert model weights (laptop/server with Python)

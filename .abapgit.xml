@@ -11,8 +11,12 @@
     <item>/tools/</item>
     <item>/LICENSE</item>
     <item>/README.md</item>
+    <item>/BACKLOG.md</item>
     <item>/CHANGELOG.md</item>
     <item>/.gitignore</item>
+    <item>/package.json</item>
+    <item>/package-lock.json</item>
+    <item>/abap_transpile.json</item>
    </IGNORE>
   </DATA>
  </asx:values>

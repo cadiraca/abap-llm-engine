@@ -60,7 +60,8 @@ CLASS zcl_llm_math DEFINITION
                 io_k        TYPE REF TO zif_llm_tensor
                 iv_position TYPE i
                 iv_head_dim TYPE i
-                iv_theta    TYPE f DEFAULT '10000.0'.
+                iv_theta    TYPE f DEFAULT '10000.0'
+                iv_split_half TYPE abap_bool DEFAULT abap_false.
 
   PRIVATE SECTION.
     CONSTANTS:
@@ -86,7 +87,7 @@ CLASS zcl_llm_math IMPLEMENTATION.
 
   METHOD silu.
     " SiLU(x) = x * sigmoid(x)
-    rv_result = iv_x * sigmoid( iv_x ).
+    rv_result = CONV f( iv_x ) * sigmoid( iv_x ).
   ENDMETHOD.
 
   METHOD softmax.
@@ -113,7 +114,7 @@ CLASS zcl_llm_math IMPLEMENTATION.
 
     " Normalize
     LOOP AT lt_result ASSIGNING FIELD-SYMBOL(<lv_r>).
-      <lv_r> = <lv_r> / lv_sum.
+      <lv_r> = CONV f( <lv_r> ) / lv_sum.
     ENDLOOP.
 
     ro_result = zcl_llm_tensor=>create_from_float_table(
@@ -133,7 +134,7 @@ CLASS zcl_llm_math IMPLEMENTATION.
     ENDLOOP.
 
     DATA(lv_mean_sq) = lv_sum_sq / lv_size.
-    DATA(lv_rms_inv) = 1 / sqrt( lv_mean_sq + iv_eps ).
+    DATA(lv_rms_inv) = 1 / sqrt( lv_mean_sq + CONV f( iv_eps ) ).
 
     " Normalize and scale by weight
     DATA(lt_result) = VALUE ty_float_tab( ).
@@ -151,6 +152,38 @@ CLASS zcl_llm_math IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD rope.
+    IF iv_split_half = abap_true.
+      DATA(lv_half) = iv_head_dim DIV 2.
+      DATA(lv_theta) = CONV f( iv_theta ).
+      DATA lv_head_base TYPE i.
+      DATA lv_pair TYPE i.
+      DATA lv_first TYPE i.
+      DATA lv_second TYPE i.
+      DATA lv_angle_split TYPE f.
+      DATA lv_a TYPE f.
+      DATA lv_b TYPE f.
+      DO 2 TIMES.
+        DATA(lo_vector) = COND #( WHEN sy-index = 1 THEN io_q ELSE io_k ).
+        lv_head_base = 0.
+        WHILE lv_head_base < lo_vector->get_size( ).
+          lv_pair = 0.
+          WHILE lv_pair < lv_half.
+            lv_first = lv_head_base + lv_pair.
+            lv_second = lv_first + lv_half.
+            lv_angle_split = iv_position / lv_theta ** ( CONV f( 2 * lv_pair ) / iv_head_dim ).
+            lv_a = lo_vector->get_value( lv_first ).
+            lv_b = lo_vector->get_value( lv_second ).
+            lo_vector->set_value( iv_index = lv_first
+              iv_value = lv_a * cos( lv_angle_split ) - lv_b * sin( lv_angle_split ) ).
+            lo_vector->set_value( iv_index = lv_second
+              iv_value = lv_b * cos( lv_angle_split ) + lv_a * sin( lv_angle_split ) ).
+            lv_pair = lv_pair + 1.
+          ENDWHILE.
+          lv_head_base = lv_head_base + iv_head_dim.
+        ENDWHILE.
+      ENDDO.
+      RETURN.
+    ENDIF.
     "--------------------------------------------------------------------
     " Apply Rotary Position Embeddings to Q and K tensors.
     " For each pair of dimensions (2i, 2i+1):
